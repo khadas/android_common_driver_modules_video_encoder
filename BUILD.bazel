@@ -1,0 +1,32 @@
+load("//build/kernel/kleaf:kernel.bzl", "ddk_headers", "ddk_module")
+load("//common_drivers:amlogic_utils.bzl", "kernel_select", "ddk_deps_select")
+
+ddk_headers(
+    name = "encoder_headers",
+    hdrs = glob([
+    ]),
+    visibility = ["//visibility:public"],
+)
+
+
+ddk_module(
+    name = "tahoe",
+    srcs = glob(
+        [
+            "tahoe/*.c",
+            "tahoe/*.h",
+        ],
+    ),
+    hdrs = [
+        "//driver_modules/video_encoder:encoder_headers",
+    ],
+    local_defines = [
+    ],
+    out = "tahoe.ko",
+    kernel_build = kernel_select(),
+    visibility = ["//visibility:public"],
+    deps = ddk_deps_select([
+        "//common_drivers/drivers/media:aml_media",
+        "//common_drivers/drivers/gki_tool:amlogic-gkitool",
+    ]),
+)
