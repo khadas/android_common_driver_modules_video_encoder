@@ -41,6 +41,7 @@
 #include <linux/of.h>
 #include <linux/slab.h>
 #include <linux/sysfs.h>
+#include <linux/dma-buf.h>
 
 #include <linux/reset.h>
 #include <linux/pm_runtime.h>
@@ -81,7 +82,9 @@
 #define LOG_DEBUG 2
 #define LOG_ERROR 3
 
-static s32 print_level = LOG_ALL;
+MODULE_IMPORT_NS(DMA_BUF);
+
+static s32 print_level = LOG_ERROR;
 #define enc_pr(level, x...) \
     do { \
         if (level >= print_level) \
@@ -120,6 +123,9 @@ static u32 cma_cfg_size;
 
 static struct tasklet_struct tahoe_tasklet;
 static struct venc_bit_firmware_info_t s_bit_firmware_info;
+
+static spinlock_t s_dma_buf_lock = __SPIN_LOCK_UNLOCKED(s_dma_buf_lock);
+static struct list_head s_dma_bufp_head = LIST_HEAD_INIT(s_dma_bufp_head);
 
 static u32 clock_a;
 
@@ -216,6 +222,269 @@ static irqreturn_t tahoe_irq_handler(int irq, void *dev_id)
     return IRQ_HANDLED;
 }
 
+static int tahoe_dma_buffer_map(struct tahoe_dma_cfg *cfg)
+{
+    int ret = -1;
+    int fd = -1;
+    struct page *page = NULL;
+    struct dma_buf *dbuf = NULL;
+    struct dma_buf_attachment *d_att = NULL;
+    struct sg_table *sg = NULL;
+    void *vaddr = NULL;
+    struct device *dev = NULL;
+    enum dma_data_direction dir;
+
+    if (cfg == NULL || (cfg->fd < 0) || cfg->dev == NULL) {
+        enc_pr(LOG_ERROR, "error dma param\n");
+        return -EINVAL;
+    }
+    fd = cfg->fd;
+    dev = cfg->dev;
+    dir = cfg->dir;
+
+    dbuf = dma_buf_get(fd);
+    if (IS_ERR_OR_NULL(dbuf)) {
+        enc_pr(LOG_ERROR, "failed to get dma buffer,fd %d\n",fd);
+        return -EINVAL;
+    }
+
+    d_att = dma_buf_attach(dbuf, dev);
+    if (IS_ERR(d_att)) {
+        enc_pr(LOG_ERROR, "failed to set dma attach\n");
+        goto attach_err;
+    }
+
+    #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 2, 0)
+    sg = dma_buf_map_attachment(d_att, dir);
+    #else
+    sg = dma_buf_map_attachment_unlocked(d_att, dir);
+    #endif
+    if (IS_ERR(sg)) {
+        enc_pr(LOG_ERROR, "failed to get dma sg\n");
+        goto map_attach_err;
+    }
+
+    page = sg_page(sg->sgl);
+    cfg->paddr = PFN_PHYS(page_to_pfn(page));
+    cfg->dbuf = dbuf;
+    cfg->attach = d_att;
+    cfg->vaddr = vaddr;
+    cfg->sg = sg;
+
+    return 0;
+
+    map_attach_err:
+    dma_buf_detach(dbuf, d_att);
+    attach_err:
+    dma_buf_put(dbuf);
+
+    return ret;
+}
+
+static void tahoe_dma_buffer_unmap(struct tahoe_dma_cfg *cfg)
+{
+    int fd = -1;
+    struct dma_buf *dbuf = NULL;
+    struct dma_buf_attachment *d_att = NULL;
+    struct sg_table *sg = NULL;
+    /*void *vaddr = NULL;*/
+    struct device *dev = NULL;
+    enum dma_data_direction dir;
+
+    if (cfg == NULL || (cfg->fd < 0) || cfg->dev == NULL
+            || cfg->dbuf == NULL /*|| cfg->vaddr == NULL*/
+            || cfg->attach == NULL || cfg->sg == NULL) {
+        enc_pr(LOG_ERROR, "unmap: Error dma param\n");
+        return;
+    }
+
+    fd = cfg->fd;
+    dev = cfg->dev;
+    dir = cfg->dir;
+    dbuf = cfg->dbuf;
+    d_att = cfg->attach;
+    sg = cfg->sg;
+
+    #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 2, 0)
+    dma_buf_unmap_attachment(d_att, sg, dir);
+    #else
+    dma_buf_unmap_attachment_unlocked(d_att, sg, dir);
+    #endif
+    dma_buf_detach(dbuf, d_att);
+    dma_buf_put(dbuf);
+
+    enc_pr(LOG_INFO, "vpu_dma_buffer_unmap fd %d\n",fd);
+}
+
+static s32 tahoe_dma_buffer_get_phys(struct tahoe_dma_cfg *cfg,
+        unsigned long *addr)
+{
+    int ret = 0;
+    if (cfg->paddr == 0)
+    { /* only mapp once */
+        ret = tahoe_dma_buffer_map(cfg);
+        if (ret < 0) {
+            enc_pr(LOG_ERROR, "vpu_dma_buffer_map failed\n");
+            return ret;
+        }
+    }
+    if (cfg->paddr) *addr = cfg->paddr;
+    enc_pr(LOG_INFO,"vpu_dma_buffer_get_phys 0x%lx\n", cfg->paddr);
+    return ret;
+}
+
+
+static s32 tahoe_src_addr_config(struct tahoe_dma_buf_info_t *pinfo,
+        struct file *filp)
+{
+    struct tahoe_dma_buf_pool_t *vbp;
+    unsigned long phy_addr;
+    struct tahoe_dma_cfg *cfg;
+    s32 idx, ret = 0;
+    if (pinfo->num_planes == 0 || pinfo->num_planes > 3)
+        return -EFAULT;
+
+    for (idx = 0; idx < pinfo->num_planes; idx++)
+        pinfo->phys_addr[idx] = 0;
+    for (idx = 0; idx < pinfo->num_planes; idx++) {
+        vbp = kzalloc(sizeof(*vbp), GFP_KERNEL);
+        if (!vbp) {
+            ret = -ENOMEM;
+            break;
+        }
+        memset(vbp, 0, sizeof(struct tahoe_dma_buf_pool_t));
+        cfg = &vbp->dma_cfg;
+        cfg->dir = DMA_TO_DEVICE;
+        cfg->fd = pinfo->fd[idx];
+        cfg->dev = &(tahoe_pdev->dev);
+        phy_addr = 0;
+        ret = tahoe_dma_buffer_get_phys(cfg, &phy_addr);
+        if (ret < 0) {
+            enc_pr(LOG_ERROR, "import fd %d failed\n", cfg->fd);
+            kfree(vbp);
+            ret = -1;
+            break;
+        }
+        pinfo->phys_addr[idx] = (ulong) phy_addr;
+        vbp->filp = filp;
+        spin_lock(&s_dma_buf_lock);
+        list_add(&vbp->list, &s_dma_bufp_head);
+        spin_unlock(&s_dma_buf_lock);
+    }
+    enc_pr(LOG_INFO, "vpu_src_addr_config phy_addr 0x%lx, 0x%lx, 0x%lx\n",
+        pinfo->phys_addr[0], pinfo->phys_addr[1], pinfo->phys_addr[2]);
+    //hoan add for canvas test
+    #if 0
+    phys_addrY = pinfo->phys_addr[0];
+    phys_addrU = pinfo->phys_addr[1];
+    phys_addrV = pinfo->phys_addr[2];
+    #endif
+
+    //end
+    /*
+        * Variable vbp will free in vpu_dma_buf_release finally.
+        */
+    /* coverity[leaked_storage] */
+    return ret;
+}
+
+static s32 tahoe_src_addr_unmap(struct tahoe_dma_buf_info_t *pinfo,
+		struct file *filp)
+{
+    struct tahoe_dma_buf_pool_t *pool, *n;
+    struct tahoe_dma_cfg vb;
+    ulong phys_addr;
+    s32 plane_idx = 0;
+    s32 ret = 0;
+    s32 found;
+
+    if (pinfo->num_planes == 0 || pinfo->num_planes > 3)
+        return -EFAULT;
+
+    enc_pr(LOG_INFO,
+        "dma_unmap planes %d fd: %d-%d-%d, phy_add: 0x%lx-%lx-%lx\n",
+        pinfo->num_planes, pinfo->fd[0],pinfo->fd[1], pinfo->fd[2],
+        pinfo->phys_addr[0], pinfo->phys_addr[1], pinfo->phys_addr[2]);
+
+    list_for_each_entry_safe(pool, n, &s_dma_bufp_head, list) {
+        found = 0;
+        if (pool->filp == filp) {
+            vb = pool->dma_cfg;
+            phys_addr = vb.paddr;
+            if (vb.fd == pinfo->fd[0])
+            {
+                if (phys_addr != pinfo->phys_addr[0]) {
+                    enc_pr(LOG_ERROR, "dma_unmap plane 0");
+                    enc_pr(LOG_ERROR, " no match ");
+                    enc_pr(LOG_ERROR, "0x%lx %lx\n",
+                        phys_addr, pinfo->phys_addr[0]);
+                }
+                found = 1;
+                plane_idx++;
+            }
+            else if (vb.fd == pinfo->fd[1]
+                && pinfo->num_planes > 1) {
+                if (phys_addr != pinfo->phys_addr[1]) {
+                    enc_pr(LOG_ERROR, "dma_unmap plane 1");
+                    enc_pr(LOG_ERROR, " no match ");
+                    enc_pr(LOG_ERROR, "0x%lx %lx\n",
+                        phys_addr, pinfo->phys_addr[1]);
+                }
+                plane_idx++;
+                found = 1;
+            }
+            else if (vb.fd == pinfo->fd[2]
+                && pinfo->num_planes > 2) {
+                if (phys_addr != pinfo->phys_addr[2]) {
+                    enc_pr(LOG_ERROR, "dma_unmap plane 2");
+                    enc_pr(LOG_ERROR, " no match ");
+                    enc_pr(LOG_ERROR, "0x%lx %lx\n",
+                        phys_addr, pinfo->phys_addr[2]);
+                }
+                plane_idx++;
+                found = 1;
+            }
+            if (found && vb.attach) {
+                tahoe_dma_buffer_unmap(&vb);
+                spin_lock(&s_dma_buf_lock);
+                list_del(&pool->list);
+                spin_unlock(&s_dma_buf_lock);
+                kfree(pool);
+            }
+        }
+    }
+
+    if (plane_idx != pinfo->num_planes) {
+        enc_pr(LOG_DEBUG, "dma_unmap fd planes not match\n");
+        enc_pr(LOG_DEBUG, " found %d need %d\n",
+                plane_idx, pinfo->num_planes);
+    }
+    return ret;
+}
+
+
+static s32 tahoe_dma_buf_release(struct file *filp)
+{
+    struct tahoe_dma_buf_pool_t *pool, *n;
+    struct tahoe_dma_cfg vb;
+
+    enc_pr(LOG_DEBUG, "tahoe_dma_buf_release\n");
+    list_for_each_entry_safe(pool, n, &s_dma_bufp_head, list) {
+        if (pool->filp == filp) {
+            vb = pool->dma_cfg;
+            if (vb.attach) {
+                tahoe_dma_buffer_unmap(&vb);
+                spin_lock(&s_dma_buf_lock);
+                list_del(&pool->list);
+                spin_unlock(&s_dma_buf_lock);
+                kfree(pool);
+            }
+        }
+    }
+    return 0;
+}
+
+
 static void tahoe_top_sw_reset(void)
 {
 	WriteTahoeRegister(TAHOE_TOP_SW_RST, 0x3FFF);
@@ -250,7 +519,7 @@ static s32 tahoe_open(struct inode *inode, struct file *filp)
             enc_pr(LOG_ERROR, "Failed to alloc dma buffer %s, phys:0x%lx\n", DEVICE_NAME, s_video_memory.phys_addr);
 
             if (s_video_memory.phys_addr)
-                codec_mm_free_for_dma(DEVICE_NAME, (u32)s_video_memory.phys_addr);
+                codec_mm_free_for_dma(DEVICE_NAME, s_video_memory.phys_addr);
 
             s_video_memory.phys_addr = 0;
             r = -ENOMEM;
@@ -308,6 +577,7 @@ static s32 tahoe_release(struct inode *inode, struct file *filp)
         /* found and free the not handled
         buffer by user applications */
         tahoe_free_buffers(filp);
+        tahoe_dma_buf_release(filp);
         //tahoe_dma_buf_release(filp); //__need_modify__
 
         spin_lock(&s_vpu_lock);
@@ -327,7 +597,7 @@ static s32 tahoe_release(struct inode *inode, struct file *filp)
                     s_video_memory.phys_addr);
                 codec_mm_free_for_dma(
                     DEVICE_NAME,
-                    (u32)s_video_memory.phys_addr);
+                    s_video_memory.phys_addr);
                 memset(&s_video_memory,
                     0, sizeof(struct venc_drv_buffer_t));
             }
@@ -337,7 +607,7 @@ static s32 tahoe_release(struct inode *inode, struct file *filp)
                     fw_buffer.phys_addr);
                 codec_mm_free_for_dma(
                     DEVICE_NAME,
-                    (u32)fw_buffer.phys_addr);
+                    fw_buffer.phys_addr);
                 memset(&fw_buffer,
                     0, sizeof(struct venc_drv_buffer_t));
             }
@@ -527,7 +797,7 @@ static long tahoe_ioctl(struct file *filp, u32 cmd, ulong arg)
                     enc_pr(LOG_ERROR, "Failed to alloc dma buffer %s, phys:0x%lx\n", DEVICE_NAME, fw_buffer.phys_addr);
 
                     if (fw_buffer.phys_addr)
-                        codec_mm_free_for_dma(DEVICE_NAME, (u32)fw_buffer.phys_addr);
+                        codec_mm_free_for_dma(DEVICE_NAME, fw_buffer.phys_addr);
 
                     fw_buffer.phys_addr = 0;
 
@@ -584,7 +854,7 @@ static long tahoe_ioctl(struct file *filp, u32 cmd, ulong arg)
                     enc_pr(LOG_ERROR, "Failed to alloc dma buffer %s, phys:0x%lx\n", DEVICE_NAME, fw_buffer.phys_addr);
 
                     if (fw_buffer.phys_addr)
-                        codec_mm_free_for_dma(DEVICE_NAME, (u32)fw_buffer.phys_addr);
+                        codec_mm_free_for_dma(DEVICE_NAME, fw_buffer.phys_addr);
 
                     fw_buffer.phys_addr = 0;
                     ret = -ENOMEM;
@@ -909,6 +1179,67 @@ static long tahoe_ioctl(struct file *filp, u32 cmd, ulong arg)
             enc_pr(LOG_ALL,"[-]IOC_NR_FOR_DEBUG\n");
         }
         break;
+        case IOC_CONFIG_DMA:
+		{
+			struct tahoe_dma_buf_info_t dma_info;
+			enc_pr(LOG_DEBUG,
+				"[+]IOC_CONFIG_DMA\n");
+
+			if (copy_from_user(&dma_info,
+				(struct tahoe_dma_buf_info_t *)arg,
+				sizeof(struct tahoe_dma_buf_info_t)))
+				return -EFAULT;
+			ret = down_interruptible(&s_vpu_sem);
+			if (ret != 0)
+				break;
+			if (tahoe_src_addr_config(&dma_info, filp)) {
+				up(&s_vpu_sem);
+				enc_pr(LOG_ERROR,
+						"src addr config error\n");
+				ret = -EFAULT;
+				break;
+			}
+			up(&s_vpu_sem);
+			ret = copy_to_user((void __user *)arg,
+				&dma_info,
+				sizeof(struct tahoe_dma_buf_info_t));
+			if (ret) {
+				ret = -EFAULT;
+				break;
+			}
+			enc_pr(LOG_DEBUG,
+				"[-]IOC_CONFIG_DMA %d, %d, %d\n",
+				dma_info.fd[0],
+				dma_info.fd[1],
+				dma_info.fd[2]);
+		}
+		break;
+        case IOC_UNMAP_DMA:
+		{
+			struct tahoe_dma_buf_info_t dma_info;
+
+			enc_pr(LOG_ALL,
+				"[+]IOC_UNMAP_DMA\n");
+
+			if (copy_from_user(&dma_info,
+				(struct tahoe_dma_buf_info_t *)arg,
+				sizeof(struct tahoe_dma_buf_info_t)))
+				return -EFAULT;
+			ret = down_interruptible(&s_vpu_sem);
+			if (ret != 0)
+				break;
+			if (tahoe_src_addr_unmap(&dma_info, filp)) {
+				up(&s_vpu_sem);
+				enc_pr(LOG_ERROR,
+					"dma addr unmap config error\n");
+				ret = -EFAULT;
+				break;
+			}
+			up(&s_vpu_sem);
+			enc_pr(LOG_ALL,
+				"[-]VDI_IOCTL_UNMAP_DMA\n");
+		}
+		break;
         default:
             return -EINVAL;
     }
@@ -1261,6 +1592,8 @@ static s32 tahoe_probe(struct platform_device *pdev)
         goto ERROR_PROVE_DEVICE;
     }
 
+    dma_coerce_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(34));
+
     enc_pr(LOG_INFO, "SUCCESS alloc_chrdev_region\n");
 
     tasklet_init(&tahoe_tasklet, tahoe_isr_tasklet, (ulong)&s_tahoe_drv_context);
@@ -1285,7 +1618,7 @@ static KV_INT_TO_VOID tahoe_remove(struct platform_device *pdev)
     if (s_video_memory.phys_addr) {
         codec_mm_free_for_dma(
             DEVICE_NAME,
-            (u32)s_video_memory.phys_addr);
+            s_video_memory.phys_addr);
         memset(&s_video_memory,
             0, sizeof(struct venc_drv_buffer_t));
     }

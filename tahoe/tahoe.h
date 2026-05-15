@@ -99,6 +99,30 @@ struct venc_drv_buffer_pool_t {
 	struct file *filp;
 };
 
+struct tahoe_dma_cfg {
+	int fd;
+	void *dev;
+	void *vaddr;
+	unsigned long paddr;
+	struct dma_buf *dbuf;
+	struct dma_buf_attachment *attach;
+	struct sg_table *sg;
+	enum dma_data_direction dir;
+};
+
+struct tahoe_dma_buf_pool_t {
+	struct list_head list;
+	struct tahoe_dma_cfg dma_cfg;
+	struct file *filp;
+};
+
+
+struct tahoe_dma_buf_info_t {
+	u32 num_planes;
+	int fd[3];
+	ulong phys_addr[3]; /* phys address for DMA buffer */
+};
+
 #define TAHOE_REG_BASE_ADDR 0xFE370000
 #define TAHOE_REG_SIZE 0x10000
 
@@ -111,6 +135,8 @@ enum {
     IOC_NR_FLUSH_BUFFER,
     IOC_NR_CACHE_INV_BUFFER,
     IOC_NR_FOR_DEBUG,
+    IOC_NR_DMA_MAP,
+    IOC_NR_DMA_UNMAP
 };
 
 #define VENC_DRV_BUF_LEN struct venc_drv_buffer_t
@@ -118,6 +144,9 @@ enum {
 #ifdef CONFIG_COMPAT
 #define VENC_DRV_BUF_LEN32 struct compat_venc_drv_buffer_t
 #endif
+
+#define VENC_DMA_MAP_LEN   struct tahoe_dma_buf_info_t
+
 
 #define TAHOE_MAGIC 'x'
 #define IOC_GET_REGISTER_INFO      _IO(TAHOE_MAGIC, IOC_NR_GET_REGISTER_INFO)
@@ -128,6 +157,8 @@ enum {
 #define IOC_FLUSH_BUFFER            _IOW(TAHOE_MAGIC, IOC_NR_FLUSH_BUFFER, VENC_DRV_BUF_LEN)
 #define IOC_CACHE_INV_BUFFER        _IOW(TAHOE_MAGIC, IOC_NR_CACHE_INV_BUFFER, VENC_DRV_BUF_LEN)
 #define IOC_NR_FOR_DEBUG            _IOR(TAHOE_MAGIC, IOC_NR_FOR_DEBUG, u32)
+#define IOC_CONFIG_DMA              _IOR(TAHOE_MAGIC, IOC_NR_DMA_MAP, VENC_DMA_MAP_LEN)
+#define IOC_UNMAP_DMA               _IOR(TAHOE_MAGIC, IOC_NR_DMA_UNMAP, VENC_DMA_MAP_LEN)
 
 #ifdef CONFIG_COMPAT
 #define IOC_GET_COMMON_BUF_INFO32           _IOR(TAHOE_MAGIC, IOC_NR_GET_COMMON_BUF_INFO, VENC_DRV_BUF_LEN32)
