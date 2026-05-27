@@ -95,6 +95,8 @@ static s32 clock_gate_count = 0;
 
 static struct venc_drv_buffer_t fw_buffer;    //fw addr
 #define MC_SIZE (4096 * 1024)
+#define MAX_INSTANCE 4
+
 static int s_interrupt_flag;
 static wait_queue_head_t s_interrupt_wait_q;
 
@@ -116,7 +118,7 @@ static spinlock_t s_vpu_lock = __SPIN_LOCK_UNLOCKED(s_vpu_lock);
 #endif
 static struct list_head s_vbp_head = LIST_HEAD_INIT(s_vbp_head);
 
-static struct venc_drv_buffer_t s_video_memory = {0};   //整个固件需要使用的buffer，当前申请了64M，传到固件中；
+static struct venc_drv_common_buffer_t s_video_memory[MAX_INSTANCE] = {0};   //每个通道单独申请36M，传到固件中；
 static struct venc_drv_buffer_t s_tahoe_register = {0};
 static bool use_reserve;
 static u32 cma_cfg_size;
@@ -507,31 +509,7 @@ static s32 tahoe_open(struct inode *inode, struct file *filp)
     atomic_set(&s_tahoe_drv_context.request_ready, 0);
     filp->private_data = (void *)(&s_tahoe_drv_context);
     spin_unlock(&s_vpu_lock);
-    if (first_open && !use_reserve) {
-#ifdef CONFIG_CMA
-        s_video_memory.size = cma_cfg_size;
-        s_video_memory.phys_addr = (ulong)codec_mm_alloc_for_dma(DEVICE_NAME, cma_cfg_size >> PAGE_SHIFT, 0, 0);
 
-        if (s_video_memory.phys_addr) {
-            enc_pr(LOG_DEBUG, "allocating phys 0x%lx, ", s_video_memory.phys_addr);
-            enc_pr(LOG_DEBUG, "virt addr 0x%lx, size %dk\n", s_video_memory.base, s_video_memory.size >> 10);
-        } else {
-            enc_pr(LOG_ERROR, "Failed to alloc dma buffer %s, phys:0x%lx\n", DEVICE_NAME, s_video_memory.phys_addr);
-
-            if (s_video_memory.phys_addr)
-                codec_mm_free_for_dma(DEVICE_NAME, s_video_memory.phys_addr);
-
-            s_video_memory.phys_addr = 0;
-            r = -ENOMEM;
-        }
-#else
-        enc_pr(LOG_ERROR, "No CMA and reserved memory for tahoe!!!\n");
-        r = -ENOMEM;
-#endif
-    } else if (!s_video_memory.phys_addr) {
-        enc_pr(LOG_ERROR, "tahoe memory is not malloced yet wait & retry!\n");
-        r = -EBUSY;
-    }
     if (first_open) {
         if ((s_tahoe_irq >= 0) && (s_tahoe_irq_requested == false)) {
             s32 err;
@@ -568,6 +546,7 @@ static s32 tahoe_release(struct inode *inode, struct file *filp)
 {
     s32 ret = 0;
     u32 open_count;
+    int i;
 
     //enc_pr(LOG_DEBUG, "vpu_release filp=%lu, f_counter=%ld\n",
             //(unsigned long)filp, filp->f_count.counter);
@@ -591,15 +570,17 @@ static s32 tahoe_release(struct inode *inode, struct file *filp)
             s_tahoe_drv_context.interrupt_reason = 0;
             s_tahoe_drv_context.interrupt_flag = 0;
 
-            if (s_video_memory.phys_addr && !use_reserve) {
-                enc_pr(LOG_DEBUG,
-                    "tahoe_release, s_video_memory 0x%lx\n",
-                    s_video_memory.phys_addr);
-                codec_mm_free_for_dma(
-                    DEVICE_NAME,
-                    s_video_memory.phys_addr);
-                memset(&s_video_memory,
-                    0, sizeof(struct venc_drv_buffer_t));
+            for (i = 0; i < MAX_INSTANCE; i++) {
+                if (s_video_memory[i].phys_addr && !use_reserve) {
+                    enc_pr(LOG_DEBUG,
+                        "tahoe_release, s_video_memory 0x%lx\n",
+                        s_video_memory[i].phys_addr);
+                    codec_mm_free_for_dma(
+                        DEVICE_NAME,
+                        s_video_memory[i].phys_addr);
+                    memset(&s_video_memory[i],
+                        0, sizeof(struct venc_drv_common_buffer_t));
+                }
             }
             if (fw_buffer.phys_addr) {
                 enc_pr(LOG_DEBUG,
@@ -706,15 +687,56 @@ static long tahoe_ioctl(struct file *filp, u32 cmd, ulong arg)
 
         case IOC_GET_COMMON_BUF_INFO:
         {
-            enc_pr(LOG_ALL,
-                "[+]IOC_GET_COMMON_BUF_INFO\n");
-            if (s_video_memory.phys_addr != 0) {
+            int chnid;
+            struct venc_drv_common_buffer_t info;
+
+            enc_pr(LOG_ALL, "[+]IOC_GET_COMMON_BUF_INFO\n");
+            ret = copy_from_user(&info, (struct venc_drv_common_buffer_t *)arg, sizeof(struct venc_drv_common_buffer_t));
+            if (ret != 0)
+                return -EFAULT;
+
+            chnid = info.chnid;
+            if (chnid < 0 || chnid >= MAX_INSTANCE)
+                return -EFAULT;
+
+            s_video_memory[chnid].chnid = chnid;
+            if (s_video_memory[chnid].phys_addr != 0) {
                 ret = copy_to_user((void __user *)arg,
-                    &s_video_memory,
-                    sizeof(struct venc_drv_buffer_t));
+                    &s_video_memory[chnid],
+                    sizeof(struct venc_drv_common_buffer_t));
                 if (ret != 0)
                     ret = -EFAULT;
+            } else {
+                ret = down_interruptible(&s_vpu_sem);
+                if (ret != 0)
+                    break;
+
+                s_video_memory[chnid].size = cma_cfg_size;
+                s_video_memory[chnid].phys_addr = (ulong)codec_mm_alloc_for_dma(DEVICE_NAME, cma_cfg_size >> PAGE_SHIFT, 0, 0);
+
+                if (s_video_memory[chnid].phys_addr) {
+                    s_video_memory[chnid].base = s_video_memory[chnid].phys_addr;
+                    enc_pr(LOG_DEBUG, "allocating phys 0x%lx, ", s_video_memory[chnid].phys_addr);
+                    enc_pr(LOG_DEBUG, "virt addr 0x%lx, size %dk\n", s_video_memory[chnid].base, s_video_memory[chnid].size >> 10);
+                } else {
+                    enc_pr(LOG_ERROR, "Failed to alloc dma buffer %s, phys:0x%lx\n", DEVICE_NAME, s_video_memory[chnid].phys_addr);
+
+                    if (s_video_memory[chnid].phys_addr)
+                        codec_mm_free_for_dma(DEVICE_NAME, s_video_memory[chnid].phys_addr);
+
+                    s_video_memory[chnid].phys_addr = 0;
+                    ret = -ENOMEM;
+                    up(&s_vpu_sem);
+                    break;
+                }
+                ret = copy_to_user((void __user *)arg,
+                    &s_video_memory[chnid],
+                    sizeof(struct venc_drv_common_buffer_t));
+                if (ret != 0)
+                    ret = -EFAULT;
+                up(&s_vpu_sem);
             }
+
             enc_pr(LOG_ALL,
                 "[-]IOC_GET_COMMON_BUF_INFO\n");
         }
@@ -723,24 +745,72 @@ static long tahoe_ioctl(struct file *filp, u32 cmd, ulong arg)
         case IOC_GET_COMMON_BUF_INFO32:
         {
             struct compat_venc_drv_buffer_t buf32;
+            int chnid;
+            struct venc_drv_common_buffer_t info;
 
             enc_pr(LOG_ALL,
                 "[+]IOC_GET_COMMON_BUF_INFO32\n");
 
+            ret = copy_from_user(&info, (struct venc_drv_common_buffer_t *)arg, sizeof(struct venc_drv_common_buffer_t));
+            if (ret != 0)
+                return -EFAULT;
+
+            chnid = info.chnid;
+            if (chnid < 0 || chnid >= MAX_INSTANCE)
+                return -EFAULT;
+
+            s_video_memory[chnid].chnid = chnid;
             memset(&buf32, 0, sizeof(struct compat_venc_drv_buffer_t));
-            buf32.size = s_video_memory.size;
+            buf32.size = s_video_memory[chnid].size;
             buf32.phys_addr =
                 (compat_ulong_t)
-                s_video_memory.phys_addr;
+                s_video_memory[chnid].phys_addr;
             buf32.virt_addr =
                 (compat_ulong_t)
-                s_video_memory.virt_addr;
-            if (s_video_memory.phys_addr != 0) {
+                s_video_memory[chnid].virt_addr;
+            if (s_video_memory[chnid].phys_addr != 0) {
                 ret = copy_to_user((void __user *)arg,
                     &buf32,
                     sizeof(struct compat_venc_drv_buffer_t));
                 if (ret != 0)
                     ret = -EFAULT;
+            } else {
+                ret = down_interruptible(&s_vpu_sem);
+                if (ret != 0)
+                    break;
+
+                s_video_memory[chnid].size = cma_cfg_size;
+                s_video_memory[chnid].phys_addr = (ulong)codec_mm_alloc_for_dma(DEVICE_NAME, cma_cfg_size >> PAGE_SHIFT, 0, 0);
+
+                if (s_video_memory[chnid].phys_addr) {
+                    s_video_memory[chnid].base = s_video_memory[chnid].phys_addr;
+                    enc_pr(LOG_DEBUG, "allocating phys 0x%lx, ", s_video_memory[chnid].phys_addr);
+                    enc_pr(LOG_DEBUG, "virt addr 0x%lx, size %dk\n", s_video_memory[chnid].base, s_video_memory[chnid].size >> 10);
+                } else {
+                    enc_pr(LOG_ERROR, "Failed to alloc dma buffer %s, phys:0x%lx\n", DEVICE_NAME, s_video_memory[chnid].phys_addr);
+
+                    if (s_video_memory[chnid].phys_addr)
+                        codec_mm_free_for_dma(DEVICE_NAME, s_video_memory[chnid].phys_addr);
+
+                    s_video_memory[chnid].phys_addr = 0;
+                    ret = -ENOMEM;
+                    up(&s_vpu_sem);
+                    break;
+                }
+
+                buf32.size = s_video_memory[chnid].size;
+                buf32.phys_addr =
+                    (compat_ulong_t)
+                    s_video_memory[chnid].phys_addr;
+                buf32.virt_addr =
+                    (compat_ulong_t)
+                    s_video_memory[chnid].virt_addr;
+                ret = copy_to_user((void __user *)arg,
+                    &buf32, sizeof(struct compat_venc_drv_buffer_t));
+                if (ret != 0)
+                    ret = -EFAULT;
+
+                up(&s_vpu_sem);
             }
             enc_pr(LOG_ALL,
                 "[-]IOC_GET_COMMON_BUF_INFO32\n");
@@ -1512,12 +1582,12 @@ static s32 tahoe_probe(struct platform_device *pdev)
     tahoe_pdev = NULL;
     s_register_flag = 0;
 
-    memset(&s_video_memory, 0, sizeof(struct venc_drv_buffer_t));
+    memset(s_video_memory, 0, sizeof(struct venc_drv_common_buffer_t));
     memset(&s_tahoe_register, 0, sizeof(struct venc_drv_buffer_t));
     memset(&s_bit_firmware_info, 0, sizeof(s_bit_firmware_info));
     memset(&res, 0, sizeof(struct resource));
 
-    cma_cfg_size = 64*SZ_1M;  //__need_modify__
+    cma_cfg_size = 36*SZ_1M;  //__need_modify__
 
     s_tahoe_register.phys_addr = TAHOE_REG_BASE_ADDR;
     s_tahoe_register.virt_addr = (unsigned long)ioremap(s_tahoe_register.phys_addr, TAHOE_REG_SIZE);
@@ -1613,14 +1683,17 @@ ERROR_PROVE_DEVICE:
 
 static KV_INT_TO_VOID tahoe_remove(struct platform_device *pdev)
 {
+    int i;
     enc_pr(LOG_DEBUG, "tahoe_remove\n");
 
-    if (s_video_memory.phys_addr) {
-        codec_mm_free_for_dma(
-            DEVICE_NAME,
-            s_video_memory.phys_addr);
-        memset(&s_video_memory,
-            0, sizeof(struct venc_drv_buffer_t));
+    for (i = 0; i < MAX_INSTANCE; i++) {
+        if (s_video_memory[i].phys_addr) {
+            codec_mm_free_for_dma(
+                DEVICE_NAME,
+                s_video_memory[i].phys_addr);
+            memset(&s_video_memory[i],
+                0, sizeof(struct venc_drv_common_buffer_t));
+        }
     }
 
     if (s_tahoe_irq_requested == true) {

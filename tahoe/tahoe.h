@@ -67,6 +67,15 @@ struct venc_drv_buffer_t {
     ulong virt_addr; /* virtual user space address */
 };
 
+struct venc_drv_common_buffer_t {
+    u32 chnid;
+    u32 size;
+    u32 cached;
+    ulong phys_addr;
+    ulong base; /* kernel logical address in use kernel */
+    ulong virt_addr; /* virtual user space address */
+};
+
 struct venc_bit_firmware_info_t {
     u32 size;                       /* size of this structure*/
     ulong reg_base_offset;
