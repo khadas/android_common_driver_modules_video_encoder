@@ -132,6 +132,13 @@ struct tahoe_dma_buf_info_t {
 	ulong phys_addr[3]; /* phys address for DMA buffer */
 };
 
+struct tahoe_dma_buf_canvas_info_t {
+	u32 num_planes;
+	u32 canvas_index;
+	int fd[3];
+	ulong phys_addr[3]; /* phys address for DMA buffer */
+};
+
 #define TAHOE_REG_BASE_ADDR 0xFE370000
 #define TAHOE_REG_SIZE 0x10000
 
@@ -145,7 +152,8 @@ enum {
     IOC_NR_CACHE_INV_BUFFER,
     IOC_NR_FOR_DEBUG,
     IOC_NR_DMA_MAP,
-    IOC_NR_DMA_UNMAP
+    IOC_NR_DMA_UNMAP,
+    IOC_NR_CANVAS_READ
 };
 
 #define VENC_DRV_BUF_LEN struct venc_drv_buffer_t
@@ -155,6 +163,8 @@ enum {
 #endif
 
 #define VENC_DMA_MAP_LEN   struct tahoe_dma_buf_info_t
+
+#define VENC_CANVAS_READ_LEN   struct tahoe_dma_buf_canvas_info_t
 
 
 #define TAHOE_MAGIC 'x'
@@ -168,6 +178,7 @@ enum {
 #define IOC_NR_FOR_DEBUG            _IOR(TAHOE_MAGIC, IOC_NR_FOR_DEBUG, u32)
 #define IOC_CONFIG_DMA              _IOR(TAHOE_MAGIC, IOC_NR_DMA_MAP, VENC_DMA_MAP_LEN)
 #define IOC_UNMAP_DMA               _IOR(TAHOE_MAGIC, IOC_NR_DMA_UNMAP, VENC_DMA_MAP_LEN)
+#define IOC_READ_CANVAS             _IOR(TAHOE_MAGIC, IOC_NR_CANVAS_READ, VENC_CANVAS_READ_LEN)
 
 #ifdef CONFIG_COMPAT
 #define IOC_GET_COMMON_BUF_INFO32           _IOR(TAHOE_MAGIC, IOC_NR_GET_COMMON_BUF_INFO, VENC_DRV_BUF_LEN32)

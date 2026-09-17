@@ -49,6 +49,8 @@
 #include <linux/poll.h>
 
 #include <linux/amlogic/media/codec_mm/codec_mm.h>
+#include <linux/amlogic/media/canvas/canvas.h>
+#include <linux/amlogic/media/canvas/canvas_mgr.h>
 
 #include "tahoe.h"
 #include "tahoe_register.h"
@@ -1247,6 +1249,69 @@ static long tahoe_ioctl(struct file *filp, u32 cmd, ulong arg)
             enc_pr(LOG_INFO, "============add_for_debug data:%d\n", data);
 
             enc_pr(LOG_ALL,"[-]IOC_NR_FOR_DEBUG\n");
+        }
+        break;
+        case IOC_READ_CANVAS:
+        {
+            struct tahoe_dma_buf_canvas_info_t dma_info;
+
+            struct canvas_s dst ;
+            u32 canvas = 0;
+            memset(&dst, 0, sizeof(dst));
+
+            if (copy_from_user(&dma_info,
+                    (struct tahoe_dma_buf_canvas_info_t *)arg,
+                    sizeof(struct tahoe_dma_buf_canvas_info_t)))
+            {
+                return -EFAULT;
+            }
+
+            ret = down_interruptible(&s_vpu_sem);
+            if (ret != 0)
+            {
+                up(&s_vpu_sem);
+                break;
+            }
+
+            canvas = dma_info.canvas_index;
+            enc_pr(LOG_DEBUG,"[+]VDI_IOCTL_READ_CANVAS,canvas = 0x%x\n",canvas);
+            if (canvas & 0xff)
+            {
+                canvas_read(canvas & 0xff, &dst);
+                dma_info.phys_addr[0] = dst.addr;
+
+                if ((canvas & 0xff00) >> 8)
+                {
+                    canvas_read((canvas & 0xff00) >> 8, &dst);
+                    dma_info.phys_addr[1] = dst.addr;
+                }
+
+                if ((canvas & 0xff0000) >> 16)
+                {
+                    canvas_read((canvas & 0xff0000) >> 16, &dst);
+                    dma_info.phys_addr[2] = dst.addr;
+                }
+
+                enc_pr(LOG_DEBUG,"[+]VDI_IOCTL_READ_CANVAS,phys_addr[0] = 0x%lx,phys_addr[1] = 0x%lx,phys_addr[2] = 0x%lx\n",dma_info.phys_addr[0],dma_info.phys_addr[1],dma_info.phys_addr[2]);
+            }
+            else
+            {
+                dma_info.phys_addr[0] = 0;
+                dma_info.phys_addr[1] = 0;
+                dma_info.phys_addr[2] = 0;
+            }
+            up(&s_vpu_sem);
+            ret = copy_to_user((void __user *)arg,
+                &dma_info,
+                sizeof(struct tahoe_dma_buf_canvas_info_t));
+
+            enc_pr(LOG_DEBUG,"[-]VDI_IOCTL_READ_CANVAS,copy_to_user End\n");
+            if (ret)
+            {
+                ret = -EFAULT;
+                break;
+            }
+
         }
         break;
         case IOC_CONFIG_DMA:
